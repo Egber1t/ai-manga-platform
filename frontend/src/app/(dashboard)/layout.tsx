@@ -1,36 +1,36 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { createClient } from "@/lib/supabase";
-import type { User } from "@supabase/supabase-js";
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
-  const [user, setUser] = useState<User | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [token] = useState(() =>
+    typeof window !== "undefined" ? localStorage.getItem("auth_token") : null
+  );
+  const [userEmail] = useState(() =>
+    typeof window !== "undefined"
+      ? localStorage.getItem("auth_user_email") || "Signed in"
+      : "Signed in"
+  );
   const router = useRouter();
-  const supabase = createClient();
 
   useEffect(() => {
-    supabase.auth.getUser().then(({ data }) => {
-      if (!data.user) {
-        router.push("/login");
-      } else {
-        setUser(data.user);
-      }
-      setLoading(false);
-    });
-  }, []);
+    if (!token) {
+      router.push("/login");
+    }
+  }, [router, token]);
 
-  async function handleLogout() {
-    await supabase.auth.signOut();
+  function handleLogout() {
+    localStorage.removeItem("auth_token");
+    localStorage.removeItem("auth_user_email");
     router.push("/login");
   }
 
-  if (loading) {
+  if (!token) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-gray-950">
-        <div className="text-gray-400">加载中...</div>
+        <div className="text-gray-400">Loading...</div>
       </div>
     );
   }
@@ -39,18 +39,16 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     <div className="min-h-screen bg-gray-950">
       <nav className="border-b border-gray-800 bg-gray-900/80 backdrop-blur-sm sticky top-0 z-50">
         <div className="max-w-7xl mx-auto px-4 h-14 flex items-center justify-between">
-          <a href="/projects" className="text-white font-bold text-lg">
-            AI 漫剧平台
-          </a>
+          <Link href="/projects" className="text-white font-bold text-lg">
+            AI Manga Platform
+          </Link>
           <div className="flex items-center gap-4">
-            <span className="text-gray-400 text-sm">
-              {user?.user_metadata?.display_name || user?.email}
-            </span>
+            <span className="text-gray-400 text-sm">{userEmail}</span>
             <button
               onClick={handleLogout}
               className="text-gray-500 hover:text-gray-300 text-sm transition-colors"
             >
-              退出
+              Sign out
             </button>
           </div>
         </div>

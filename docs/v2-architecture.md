@@ -82,7 +82,7 @@ Volcengine 生成结果返回临时 CDN URL 后：
 
 - 面向中国大陆用户，避免依赖可能访问不稳定的海外认证服务。
 - 自部署一台 ECS 即可跑完整系统：FastAPI、PostgreSQL、前端、任务 worker。
-- 不依赖 Supabase Auth，不需要 `/auth/sync`。
+- 不依赖第三方认证服务。
 - 登录、用户管理、token 签发、token 校验都由 FastAPI 自己实现。
 
 后端目标方案：
@@ -128,21 +128,32 @@ MVP 过渡方案：
 
 ## 4. 核心生产流程
 
-系统保留原 skill 的 8 步手动流水线。编导逐步触发，Gate 自动检查。
+系统保留原 skill 的 8 步流水线，但明确区分两类控制点：
+
+- Gate（自动门禁）：skill 里的规则检查逻辑，后端自动跑，结果展示给用户。
+- 人工审核卡点：用户必须点“通过”或“确认”按钮才能进入下一步的强制暂停点。
+
+MCN 客户要求人为干预只有 3 个卡点，其余环节全自动。
 
 ```text
-规划
-  -> 剧本
-  -> 台词
-  -> Gate0
-  -> 素材生成
-  -> Gate1
-  -> 视频提示词 + 视频生成
-  -> Gate2
-  -> 结算
-  -> Gate3
-  -> 转场
-  -> 合集
+阶段                         自动 Gate                 需要用户交互吗
+规划                         -                         否
+剧本+台词                    Gate0                    是：卡点1/2 用户审核通过
+素材生成                     Gate1                    是：卡点3 用户 4 选 1
+视频生成前                   Gate2 自动扫描            否，失败则阻断
+视频生成                     -                         否
+结算                         Gate3 自动时间线检查      否，失败则阻断
+转场                         -                         否
+合集                         -                         否，系统给 ffmpeg concat 清单
+```
+
+顺序：
+
+```text
+规划 -> 剧本+台词 -> Gate0 -> [卡点1/2 用户审核通过]
+     -> 素材生成 -> Gate1 -> [卡点3 用户选图]
+     -> 视频生成前 Gate2 自动扫描 -> 视频生成 -> 结算
+     -> Gate3 自动时间线检查 -> 转场 -> 合集
 ```
 
 ### 4.1 规划
@@ -441,26 +452,57 @@ backend/
 
 原计划里的 `oss.py`、S3、TOS 长期对象存储不进入当前版本。
 
-### 6.2 任务执行策略
+### 6.2 轮询方案（明确）
 
-图片任务：
+不使用 Celery。不使用 Redis broker。
 
-- 可直接提交 Volcengine。
-- 根据 API 返回形态决定同步返回或轮询。
+分两种后台任务处理方式：
 
-视频任务：
+#### A. 一次性短任务：FastAPI BackgroundTasks
 
-- Seedance 2.0 Fast 并发限制为 1。
-- 后端需要任务队列或 DB 锁。
-- 只允许一个 `video_*` 任务处于实际提交/生成中。
-- 其他任务保持 `queued`。
+用例：
 
-轮询：
+- 编导点“生成”后，后端立即调火山 API 拿 `task_id`。
+- 后端把 `task_id`、请求 payload、初始状态写入 `segments` / `generation_tasks`。
+- 后端返回 `202 Accepted`。
 
-- 后端调用 `query_result` 更新 `generation_tasks`。
-- 前端轮询后端任务状态，不直接轮询 Volcengine。
+生命周期：
 
-MVP 可先用 FastAPI 后台任务或简单 DB 队列；后续如任务量增加，再引入 Redis/Celery。
+- 从 HTTP 请求接收到响应返回，几秒内完成。
+- 这类任务不负责长期轮询，只负责提交任务和落库。
+
+#### B. 长期后台轮询：独立 poller 进程
+
+文件：
+
+- `backend/poller.py`
+
+内容：
+
+- 使用 `asyncio` 定时循环。
+- 每 15 秒扫一次数据库。
+- 查出 `video_status IN ('queued', 'generating')` 的任务。
+- 批量调用火山 `query_result`。
+- `succeeded`：更新 `segments.video_url` 和 `segments.video_status='succeeded'`，同步更新 `generation_tasks`。
+- `failed`：记录 `error_message`，并把状态更新为 `failed`。
+
+部署：
+
+- 作为独立进程启动，不和 FastAPI 共进程。
+- `docker-compose` 里是独立 service：
+
+```yaml
+services:
+  backend:    # gunicorn FastAPI 多 worker
+  poller:     # python poller.py 单进程
+  postgres:
+```
+
+#### 技术决策记录
+
+- 不用 Celery：任务种类只有一种（轮询火山），Celery 是杀鸡用牛刀。
+- 拆 poller 进程：避免 FastAPI 多 worker 时定时循环重复跑。
+- 不用 Redis：MVP 阶段没有缓存、队列、pub/sub 需求。
 
 ## 7. API 规划
 
@@ -557,12 +599,10 @@ MVP 可先用 FastAPI 后台任务或简单 DB 队列；后续如任务量增加
 | --- | --- |
 | `/projects/new` | 创建项目 |
 | `/projects/{projectId}/bible` | 项目设定、风格规则、角色和场景 |
-| `/projects/{projectId}/episodes/{episodeId}` | 单集工作台 |
-| `/projects/{projectId}/episodes/{episodeId}/screenplay` | 剧本 |
-| `/projects/{projectId}/episodes/{episodeId}/dialogue` | 台词 |
-| `/projects/{projectId}/episodes/{episodeId}/assets` | 素材生成与选择 |
-| `/projects/{projectId}/episodes/{episodeId}/videos` | 视频提示词与生成 |
-| `/projects/{projectId}/episodes/{episodeId}/gates` | Gate 检查结果 |
+| `/projects/{projectId}/episodes/{episodeId}/review` | 剧本台词审核页，覆盖卡点1和卡点2 |
+| `/projects/{projectId}/episodes/{episodeId}/assets` | 角色图 4 选 1，卡点3 |
+| `/projects/{projectId}/episodes/{episodeId}/videos` | 视频生成状态页，只展示生成/排队/失败状态，不是审核卡点 |
+| `/projects/{projectId}/episodes/{episodeId}/gates` | Gate 检查详情页，只用于查看详情，不是必经路径 |
 | `/projects/{projectId}/episodes/{episodeId}/delivery` | 下载与交付 |
 | `/admin/users` | 用户管理 |
 | `/admin/tasks` | 任务监控 |
@@ -578,7 +618,7 @@ MVP 可先用 FastAPI 后台任务或简单 DB 队列；后续如任务量增加
 - 集数 CRUD
 - 项目/集数 owner 隔离逻辑
 - Next.js 项目骨架
-- 自建登录页骨架仍待改造，当前代码里还残留 Supabase 登录/注册实现
+- 自建登录页骨架已开始改造，公开注册入口需要保持删除状态
 - dashboard layout
 - 项目列表页
 - 项目详情页
@@ -641,8 +681,7 @@ MVP 可先用 FastAPI 后台任务或简单 DB 队列；后续如任务量增加
 | `status` | 查看项目状态 | `GET /api/projects/{id}/status` |
 | `images` | 生成角色/场景图 | `POST /api/assets/generate-image` |
 | `threeway` | 生成三视图 | `POST /api/assets/image2image` |
-| `videos --draft` | 生成 Fast 草稿 | `POST /api/segments/{id}/generate-video?mode=draft` |
-| `videos` | 生成正式视频 | `POST /api/segments/{id}/generate-video?mode=final` |
+| `videos` | 使用 Seedance 2.0 Fast 生成视频 | `POST /api/segments/{id}/generate-video` |
 | `transitions` | 生成集间转场 | `POST /api/segments/{id}/generate-transition` |
 | `assemble` | 合集拼接 | 后端生成有顺序的 ffmpeg concat 清单和本地执行命令，编导下载素材后本地运行 |
 | `poll` | 轮询下载 | `workers/video_poller.py` + `GET /api/tasks/{id}` |
@@ -762,7 +801,6 @@ Web SaaS 不一定在服务器生成最终本地文件名，但必须保存建�
 | 角色三视图 | `角色-[角色名]-三视图.png` |
 | 场景图 | `场景-[地点]-[时间段].png` |
 | 视频正片 | `第[XX]集[XX]段-[段名].mp4` |
-| 视频草稿 | `草稿-第[XX]集[XX]段-[段名].mp4` |
 | 转场视频 | `转场-EP[XX]到EP[XX]-[场景描述]-4s.mp4` |
 
 建议在 `assets.metadata`、`segments.metadata` 或新增字段中保存：
@@ -801,11 +839,13 @@ Web SaaS 不一定在服务器生成最终本地文件名，但必须保存建�
 统一状态：
 
 ```text
-draft
-  -> queued
+queued
   -> submitting
   -> generating
   -> succeeded
+
+queued
+  -> submitting
   -> failed
 ```
 
@@ -837,7 +877,7 @@ draft
 
 1. 修复当前代码可运行性
    - 修复前端 lint 中的 `next/link` 问题。
-   - 删除 `/register` 页面，移除 Supabase env 对 build 的阻塞。
+   - 删除 `/register` 页面，移除第三方认证环境变量对 build 的阻塞。
    - 修复后端 model import 问题。
 
 2. 打通认证

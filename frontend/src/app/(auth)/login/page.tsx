@@ -2,7 +2,8 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
-import { createClient } from "@/lib/supabase";
+
+const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
 export default function LoginPage() {
   const [email, setEmail] = useState("");
@@ -10,36 +11,48 @@ export default function LoginPage() {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const router = useRouter();
-  const supabase = createClient();
 
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
     setLoading(true);
     setError("");
-    const { error } = await supabase.auth.signInWithPassword({ email, password });
-    if (error) {
-      setError(error.message);
-      setLoading(false);
-    } else {
+
+    try {
+      const res = await fetch(`${API_URL}/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email, password }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || "Login failed");
+      }
+
+      localStorage.setItem("auth_token", data.access_token);
+      localStorage.setItem("auth_user_email", data.user?.email || email);
       router.push("/projects");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Login failed");
+    } finally {
+      setLoading(false);
     }
   }
 
   return (
     <div className="min-h-screen flex items-center justify-center bg-gray-950">
       <div className="w-full max-w-md p-8 bg-gray-900 rounded-2xl border border-gray-800">
-        <h1 className="text-2xl font-bold text-white mb-6 text-center">AI 漫剧平台</h1>
+        <h1 className="text-2xl font-bold text-white mb-6 text-center">AI Manga Platform</h1>
         <form onSubmit={handleLogin} className="space-y-4">
           <input
             type="email"
-            placeholder="邮箱"
+            placeholder="Email"
             value={email}
             onChange={(e) => setEmail(e.target.value)}
             className="w-full px-4 py-3 bg-gray-800 border border-gray-700 rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-purple-500"
           />
           <input
             type="password"
-            placeholder="密码"
+            placeholder="Password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             className="w-full px-4 py-3 bg-gray-800 border border-gray-700 rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-purple-500"
@@ -50,14 +63,11 @@ export default function LoginPage() {
             disabled={loading}
             className="w-full py-3 bg-purple-600 hover:bg-purple-700 disabled:opacity-50 text-white rounded-lg font-medium transition-colors"
           >
-            {loading ? "登录中..." : "登录"}
+            {loading ? "Signing in..." : "Sign in"}
           </button>
         </form>
         <p className="mt-4 text-center text-gray-500 text-sm">
-          还没有账号？{" "}
-          <a href="/register" className="text-purple-400 hover:text-purple-300">
-            注册
-          </a>
+          Employee accounts are created by an admin.
         </p>
       </div>
     </div>
