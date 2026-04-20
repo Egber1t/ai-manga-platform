@@ -13,6 +13,11 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       ? localStorage.getItem("auth_user_email") || "Signed in"
       : "Signed in"
   );
+  const [isAdmin] = useState(() =>
+    typeof window !== "undefined"
+      ? localStorage.getItem("auth_user_role") === "admin"
+      : false
+  );
   const router = useRouter();
 
   useEffect(() => {
@@ -24,6 +29,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   function handleLogout() {
     localStorage.removeItem("auth_token");
     localStorage.removeItem("auth_user_email");
+    localStorage.removeItem("auth_user_role");
     router.push("/login");
   }
 
@@ -43,7 +49,16 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             AI Manga Platform
           </Link>
           <div className="flex items-center gap-4">
+            {isAdmin && (
+              <div className="flex gap-3">
+                <Link href="/admin/users" className="text-gray-500 hover:text-gray-300 text-sm transition-colors">用户管理</Link>
+                <Link href="/admin/tasks" className="text-gray-500 hover:text-gray-300 text-sm transition-colors">任务监控</Link>
+              </div>
+            )}
             <span className="text-gray-400 text-sm">{userEmail}</span>
+            <Link href="/settings" className="text-gray-500 hover:text-gray-300 text-sm transition-colors">
+              设置
+            </Link>
             <button
               onClick={handleLogout}
               className="text-gray-500 hover:text-gray-300 text-sm transition-colors"

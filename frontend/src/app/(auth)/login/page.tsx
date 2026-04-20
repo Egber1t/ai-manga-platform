@@ -30,6 +30,7 @@ export default function LoginPage() {
 
       localStorage.setItem("auth_token", data.access_token);
       localStorage.setItem("auth_user_email", data.user?.email || email);
+      localStorage.setItem("auth_user_role", data.user?.role || "editor");
       router.push("/projects");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Login failed");

@@ -9,6 +9,11 @@ class Settings(BaseSettings):
     deepseek_api_key: str = ""
     volcengine_api_key: str = ""
 
+    # File storage paths (relative to backend working directory)
+    temp_upload_dir: str = "uploads/temp"
+    asset_character_dir: str = "uploads/assets/characters"
+    asset_scene_dir: str = "uploads/assets/scenes"
+
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
 
 

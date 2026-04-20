@@ -80,6 +80,62 @@ async def get_episode(
     return episode
 
 
+@router.post("/{episode_id}/approve-script", response_model=EpisodeOut)
+async def approve_script(
+    episode_id: uuid.UUID,
+    user: UserProfile = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Advance episode from screenplay_review/dialogue_review to assets_review."""
+    episode = await db.get(Episode, episode_id)
+    if not episode:
+        raise HTTPException(404, "Episode not found")
+    await _verify_project_access(episode.project_id, user, db)
+    if episode.status not in ("screenplay_review", "dialogue_review", "draft"):
+        raise HTTPException(422, f"Cannot approve script in status '{episode.status}'")
+    episode.status = "assets_review"
+    await db.commit()
+    await db.refresh(episode)
+    return episode
+
+
+@router.post("/{episode_id}/revoke-script-approval", response_model=EpisodeOut)
+async def revoke_script_approval(
+    episode_id: uuid.UUID,
+    user: UserProfile = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Revert episode status back to screenplay_review for re-editing."""
+    episode = await db.get(Episode, episode_id)
+    if not episode:
+        raise HTTPException(404, "Episode not found")
+    await _verify_project_access(episode.project_id, user, db)
+    if episode.status not in ("assets_review", "dialogue_review"):
+        raise HTTPException(422, f"Cannot revoke approval in status '{episode.status}'")
+    episode.status = "screenplay_review"
+    await db.commit()
+    await db.refresh(episode)
+    return episode
+
+
+@router.post("/{episode_id}/regenerate-script", response_model=EpisodeOut)
+async def regenerate_script(
+    episode_id: uuid.UUID,
+    user: UserProfile = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Reset episode status to draft so screenplay/dialogue can be re-edited.
+    Existing content is preserved; only the status is reverted."""
+    episode = await db.get(Episode, episode_id)
+    if not episode:
+        raise HTTPException(404, "Episode not found")
+    await _verify_project_access(episode.project_id, user, db)
+    episode.status = "draft"
+    await db.commit()
+    await db.refresh(episode)
+    return episode
+
+
 @router.patch("/{episode_id}", response_model=EpisodeOut)
 async def update_episode(
     episode_id: uuid.UUID,

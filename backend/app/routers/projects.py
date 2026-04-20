@@ -1,5 +1,6 @@
 import uuid
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -97,3 +98,59 @@ async def delete_project(
     project = await _get_project_for_user(project_id, user, db)
     await db.delete(project)
     await db.commit()
+
+
+# ── Style memory ──────────────────────────────────────────────────────────
+
+class StyleMemoryOut(BaseModel):
+    dialogue_style_edits: list
+    style_preferences: dict
+    model_config = {"from_attributes": True}
+
+
+class StyleMemoryUpdate(BaseModel):
+    dialogue_style_edits: list | None = None
+    style_preferences: dict | None = None
+
+
+async def _get_or_create_style_memory(
+    project_id: uuid.UUID, db: AsyncSession
+) -> UserStyleMemory:
+    result = await db.execute(
+        select(UserStyleMemory).where(UserStyleMemory.project_id == project_id)
+    )
+    mem = result.scalar_one_or_none()
+    if not mem:
+        mem = UserStyleMemory(project_id=project_id)
+        db.add(mem)
+        await db.commit()
+        await db.refresh(mem)
+    return mem
+
+
+@router.get("/{project_id}/style-memory", response_model=StyleMemoryOut)
+async def get_style_memory(
+    project_id: uuid.UUID,
+    user: UserProfile = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await _get_project_for_user(project_id, user, db)
+    return await _get_or_create_style_memory(project_id, db)
+
+
+@router.put("/{project_id}/style-memory", response_model=StyleMemoryOut)
+async def update_style_memory(
+    project_id: uuid.UUID,
+    data: StyleMemoryUpdate,
+    user: UserProfile = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await _get_project_for_user(project_id, user, db)
+    mem = await _get_or_create_style_memory(project_id, db)
+    if data.dialogue_style_edits is not None:
+        mem.dialogue_style_edits = data.dialogue_style_edits
+    if data.style_preferences is not None:
+        mem.style_preferences = data.style_preferences
+    await db.commit()
+    await db.refresh(mem)
+    return mem

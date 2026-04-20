@@ -45,8 +45,8 @@ AI Manga Platform 是面向 MCN 编导团队的内部 Web SaaS 工具。
 
 约束：
 
-- Seedance 2.0 Fast 并发限制按 1 处理。
-- 后端必须保证同一时刻只提交一个 Seedance 视频任务。
+- Seedance 2.0 Fast 并发限制按 3 处理。
+- 后端必须保证同一时刻最多提交 3 个 Seedance 视频任务。
 - 多个视频任务进入队列，前端展示排队、生成中、成功、失败状态。
 
 ### 2.3 存储策略
@@ -58,12 +58,14 @@ Volcengine 生成结果返回临时 CDN URL 后：
 - 后端把 URL、任务状态、原始响应、过期时间记录到 DB。
 - 前端直接用 URL 预览图片/视频。
 - 前端提供下载按钮。
-- 编导把最终素材下载到本地电脑磁盘保存。
+- 编导必须及时把最终素材下载到本地电脑磁盘保存。CDN URL 过期后不承诺可恢复，只能提示重新生成或重新下载新的结果。
+- 系统侧需要把生成后的三视图、人物素材图、场景素材图保存到服务器对应素材文件夹，作为 Web SaaS 的素材资产副本。
 
 例外：
 
 - `image2image` 的参考图上传到服务器临时目录。
 - 临时目录文件只服务于一次 API 调用或短期重试，后续可定期清理。
+- 仅用户上传的参考图按临时文件处理；AI 生成的三视图、人物图、场景图需要保留。
 
 ## 3. 用户与权限
 
@@ -98,8 +100,10 @@ Volcengine 生成结果返回临时 CDN URL 后：
 
 - 不提供公开注册。
 - 删除 `/register` 页面。
+- 当前代码中不应再保留 `/register` 页面或公开注册入口；后续也不再作为待实现项。
 - 仅 admin 可在后台创建员工账号或重置初始密码。
 - 员工拿到账号后登录系统，后续可支持首次登录改密码。
+- 初始 admin 账号由系统启动/初始化脚本生成，并把一次性初始账号信息保存为本地 `.txt` 文件，交付后由管理员首次登录再修改密码。
 
 MVP 过渡方案：
 
@@ -132,6 +136,7 @@ MVP 过渡方案：
 
 - Gate（自动门禁）：skill 里的规则检查逻辑，后端自动跑，结果展示给用户。
 - 人工审核卡点：用户必须点“通过”或“确认”按钮才能进入下一步的强制暂停点。
+- 撤回与重生成：用户可撤回已确认的审核结果，或重新生成剧本、台词、素材、视频。重新生成应创建新的任务版本并保留历史记录，不直接覆盖旧结果。
 
 MCN 客户要求人为干预只有 3 个卡点，其余环节全自动。
 
@@ -226,6 +231,13 @@ MCN 客户要求人为干预只有 3 个卡点，其余环节全自动。
 
 - `assets`
 - `generation_tasks`
+
+文件落点：
+
+- 人物素材图保存到服务器素材角色目录。
+- 三视图保存到服务器素材角色目录。
+- 场景素材图保存到服务器素材场景目录。
+- 用户上传参考图只进入临时目录，不作为长期资产保存。
 
 ### 4.6 Gate1：素材检查
 
@@ -482,6 +494,7 @@ backend/
 - 使用 `asyncio` 定时循环。
 - 每 15 秒扫一次数据库。
 - 查出 `video_status IN ('queued', 'generating')` 的任务。
+- Seedance 提交并发上限为 3；当 `submitting` 或 `generating` 的视频任务数量达到 3 时，新视频任务保持 `queued`。
 - 批量调用火山 `query_result`。
 - `succeeded`：更新 `segments.video_url` 和 `segments.video_status='succeeded'`，同步更新 `generation_tasks`。
 - `failed`：记录 `error_message`，并把状态更新为 `failed`。
@@ -538,6 +551,9 @@ services:
 | `POST` | `/api/episodes` | 创建集数 |
 | `GET` | `/api/episodes/{id}` | 集数详情 |
 | `PATCH` | `/api/episodes/{id}` | 更新集数 |
+| `POST` | `/api/episodes/{id}/approve-script` | 确认剧本/台词审核卡点 |
+| `POST` | `/api/episodes/{id}/revoke-script-approval` | 撤回剧本/台词审核 |
+| `POST` | `/api/episodes/{id}/regenerate-script` | 重新生成剧本或台词，保留历史版本 |
 
 ### 7.4 Assets
 
@@ -547,6 +563,8 @@ services:
 | `POST` | `/api/assets/image2image` | 上传参考图并调 SeedDream image2image |
 | `GET` | `/api/assets/by-project/{project_id}` | 项目素材列表 |
 | `PATCH` | `/api/assets/{id}/select` | 选择候选素材 |
+| `POST` | `/api/assets/{id}/revoke-selection` | 撤回素材选择 |
+| `POST` | `/api/assets/{id}/regenerate` | 重新生成素材候选，保留历史版本 |
 | `GET` | `/api/assets/{id}/download` | 返回可下载 URL |
 
 ### 7.5 Segments / Videos
@@ -555,6 +573,7 @@ services:
 | --- | --- | --- |
 | `POST` | `/api/segments/{id}/prompt` | 生成或更新视频提示词 |
 | `POST` | `/api/segments/{id}/generate-video` | 提交 Seedance multimodal2video |
+| `POST` | `/api/segments/{id}/regenerate-video` | 重新生成视频，保留历史版本 |
 | `POST` | `/api/segments/{id}/generate-transition` | 提交 Seedance frames2video |
 | `GET` | `/api/segments/{id}` | 查询分段和视频状态 |
 
@@ -628,7 +647,7 @@ services:
 
 - 自建 JWT 登录与校验
 - admin 创建员工账号接口
-- 删除 `/register` 页面与公开注册入口
+- 持续确认 `/register` 页面与公开注册入口保持删除状态
 - admin 用户管理
 - SeedDream API 封装
 - Seedance 2.0 Fast API 封装
@@ -645,6 +664,15 @@ services:
 迁移原则：业务逻辑不变，执行载体变化。
 
 原 `anime-video-production` skill 中的导演视角、真相文件、三层规则栈、集数门禁、多 Agent 流水线、命名规范、15 秒分段、4 秒转场、提示词三段式结构全部保留。
+
+已克隆并核对原仓库：
+
+- 本地核对路径：`C:\Users\DELL\Desktop\anime-video-production-upstream`
+- GitHub 来源：`https://github.com/Egber1t/anime-video-production.git`
+- 原仓库核心文件只有 `SKILL.md`、`README.md`、`auto_submit.py`。
+- `auto_submit.py` 实际实现了命名、素材顺序解析、SeedDream/Seedance CLI 调用、Gate2 提示词正则检查、Gate3 时间线检查、轮询下载和 ffmpeg concat。
+- Gate0、Gate1 的完整业务规则主要写在 `SKILL.md` 中，迁移时应按文档规则落成后端检查逻辑。
+- 原脚本中的 `asset_truth.json` 更接近素材生成状态记录；Web SaaS 中对应 `assets` + `generation_tasks`。
 
 变化只发生在执行层：
 
@@ -855,11 +883,12 @@ queued
 - `cancelled`
 - `expired_url`
 
-视频任务串行规则：
+视频任务并发规则：
 
-- 所有 `video_multimodal2video` 和 `video_frames2video` 共享同一把 Seedance 锁。
-- 只要存在 `submitting` 或 `generating` 的视频任务，新视频任务只能进入 `queued`。
-- 任务完成或失败后，worker 再取下一个 queued 任务。
+- 所有 `video_multimodal2video` 和 `video_frames2video` 共享同一个 Seedance 并发配额池。
+- 同一时刻最多允许 3 个视频任务处于 `submitting` 或 `generating`。
+- 当运行中视频任务少于 3 个时，worker 再从 `queued` 中按创建时间取任务补位。
+- 多进程或多实例部署时，并发配额必须通过数据库原子更新或数据库锁实现，不能只依赖进程内内存锁。
 
 错误分类保留原脚本经验：
 
@@ -877,13 +906,14 @@ queued
 
 1. 修复当前代码可运行性
    - 修复前端 lint 中的 `next/link` 问题。
-   - 删除 `/register` 页面，移除第三方认证环境变量对 build 的阻塞。
+   - 确认 `/register` 页面和公开注册入口保持删除状态，移除第三方认证环境变量对 build 的阻塞。
    - 修复后端 model import 问题。
 
 2. 打通认证
    - 增加 `email`、`password_hash`、`is_active` 字段。
    - 实现 `/auth/login`、`/auth/me`。
    - 实现 FastAPI 自签 JWT 和校验依赖。
+   - 实现初始 admin 账号生成脚本，输出一次性账号信息到本地 `.txt` 文件。
    - 实现 admin 创建/禁用员工账号。
    - 前端 API client 自动携带 JWT。
 
@@ -892,10 +922,11 @@ queued
    - `services/seedream.py`
    - `services/seedance.py`
    - `services/temp_files.py`
+   - 生成后的三视图、人物素材图、场景素材图落到服务器对应素材目录。
 
 4. 落地任务系统
    - `GenerationTask` 状态流转。
-   - Seedance 并发限制为 1。
+   - Seedance 并发限制为 3。
    - `query_result` 轮询。
 
 5. 落地素材与视频工作台
