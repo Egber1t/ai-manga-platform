@@ -76,19 +76,35 @@ Volcengine 生成结果返回临时 CDN URL 后：
 
 ### 3.2 认证方案
 
-前端使用 Supabase Auth 登录。
+最终方案：自建 JWT。
+
+选择原因：
+
+- 面向中国大陆用户，避免依赖可能访问不稳定的海外认证服务。
+- 自部署一台 ECS 即可跑完整系统：FastAPI、PostgreSQL、前端、任务 worker。
+- 不依赖 Supabase Auth，不需要 `/auth/sync`。
+- 登录、用户管理、token 签发、token 校验都由 FastAPI 自己实现。
 
 后端目标方案：
 
-- 前端携带 Supabase JWT 调用后端。
-- 后端校验 JWT，读取 `sub` 和 `email`。
-- 后端通过 `/auth/sync` 把 Supabase 用户同步到 `user_profiles`。
-- `ADMIN_EMAILS` 命中的邮箱自动赋予 `admin`。
+- 用户账号存储在 `user_profiles`。
+- 密码使用安全哈希保存，例如 `password_hash`。
+- 登录成功后 FastAPI 签发 JWT access token。
+- 前端在 API 请求中携带 `Authorization: Bearer <token>`。
+- 后端校验 JWT 后读取 `user_id`、`role`、`is_active`。
+- `is_active=false` 的用户禁止登录和调用业务 API。
+
+账号创建策略：
+
+- 不提供公开注册。
+- 删除 `/register` 页面。
+- 仅 admin 可在后台创建员工账号或重置初始密码。
+- 员工拿到账号后登录系统，后续可支持首次登录改密码。
 
 MVP 过渡方案：
 
 - 当前代码仍使用 `X-User-Id` header。
-- 后续应替换为 Supabase JWT，避免前端伪造用户 ID。
+- 后续应替换为自建 JWT，避免前端伪造用户 ID。
 
 ### 3.3 用户表目标字段
 
@@ -96,9 +112,10 @@ MVP 过渡方案：
 
 | 字段 | 说明 |
 | --- | --- |
-| `id` | Supabase user id |
-| `email` | 用户邮箱，来自 Supabase JWT |
+| `id` | 系统用户 id |
+| `email` | 用户邮箱，唯一登录标识 |
 | `display_name` | 展示名 |
+| `password_hash` | 密码哈希 |
 | `role` | `editor` 或 `admin` |
 | `is_active` | 是否启用 |
 | `created_at` | 创建时间 |
@@ -107,7 +124,6 @@ MVP 过渡方案：
 
 - 不删除账号。
 - 设置 `is_active=false`。
-- 如接 Supabase Admin API，再同步 ban Supabase 用户。
 - 项目 `owner_id` 不转移，admin 可代管。
 
 ## 4. 核心生产流程
@@ -277,7 +293,35 @@ MVP 过渡方案：
 
 转场使用 Seedance 2.0 Fast `frames2video`。
 
-合集阶段不负责长期云端存储。系统提供结果预览和下载入口，编导下载到本地电脑磁盘后进入后续剪辑或发布流程。
+合集阶段不在服务器端拼接大视频，也不负责长期云端存储。系统提供：
+
+- 按顺序排列的视频段和转场列表。
+- 每个素材的 CDN 下载 URL。
+- 建议本地文件名。
+- 可直接复制执行的 `ffmpeg concat` 本地命令。
+- 可下载的 concat filelist 文本内容。
+
+编导流程：
+
+1. 在交付页下载本集或全项目视频素材到本地电脑磁盘。
+2. 按系统给出的建议文件名保存。
+3. 下载或复制系统生成的 `_合集列表.txt`。
+4. 在本地运行系统生成的 ffmpeg 命令完成合集拼接。
+
+示例：
+
+```bash
+ffmpeg -f concat -safe 0 -i _合集列表.txt -c copy 最终合集.mp4 -y
+```
+
+filelist 示例：
+
+```text
+file '第01集01段-俯瞰燃烧村庄.mp4'
+file '第01集02段-手伸出灰烬睁眼.mp4'
+file '转场-EP01到EP02-针叶林入竹林-4s.mp4'
+file '第02集01段-舌鬼从树影探出.mp4'
+```
 
 ## 5. 数据模型规划
 
@@ -379,7 +423,8 @@ backend/
       gates.py
       tasks.py
     services/
-      supabase.py
+      security.py
+      users.py
       volcengine.py
       seedream.py
       seedance.py
@@ -423,7 +468,11 @@ MVP 可先用 FastAPI 后台任务或简单 DB 队列；后续如任务量增加
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `POST` | `/auth/sync` | Supabase 登录后同步用户到 `user_profiles` |
+| `POST` | `/auth/login` | 邮箱和密码登录，返回 JWT |
+| `POST` | `/auth/logout` | 前端清除 token，后端可选记录失效 token |
+| `GET` | `/auth/me` | 返回当前登录用户 |
+| `POST` | `/api/admin/users` | admin 创建员工账号 |
+| `PATCH` | `/api/admin/users/{id}` | admin 禁用/启用账号或重置密码 |
 
 ### 7.2 Projects
 
@@ -485,12 +534,20 @@ MVP 可先用 FastAPI 后台任务或简单 DB 队列；后续如任务量增加
 | `POST` | `/api/tasks/poll` | 后端触发一次 query_result 轮询 |
 | `GET` | `/api/admin/tasks` | admin 查看全局任务 |
 
+### 7.8 Delivery
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `GET` | `/api/delivery/episode/{episode_id}/manifest` | 返回本集下载清单、建议文件名、ffmpeg filelist |
+| `GET` | `/api/delivery/project/{project_id}/manifest` | 返回全项目下载清单、建议文件名、ffmpeg filelist |
+| `GET` | `/api/delivery/episode/{episode_id}/ffmpeg-command` | 返回本集本地拼接命令 |
+| `GET` | `/api/delivery/project/{project_id}/ffmpeg-command` | 返回全项目本地拼接命令 |
+
 ## 8. 前端页面规划
 
 ### 8.1 已有页面
 
 - `/login`
-- `/register`
 - `/projects`
 - `/projects/{projectId}`
 
@@ -521,7 +578,7 @@ MVP 可先用 FastAPI 后台任务或简单 DB 队列；后续如任务量增加
 - 集数 CRUD
 - 项目/集数 owner 隔离逻辑
 - Next.js 项目骨架
-- Supabase 登录/注册页面
+- 自建登录页骨架仍待改造，当前代码里还残留 Supabase 登录/注册实现
 - dashboard layout
 - 项目列表页
 - 项目详情页
@@ -529,8 +586,9 @@ MVP 可先用 FastAPI 后台任务或简单 DB 队列；后续如任务量增加
 
 未完成：
 
-- Supabase JWT 后端校验
-- `/auth/sync`
+- 自建 JWT 登录与校验
+- admin 创建员工账号接口
+- 删除 `/register` 页面与公开注册入口
 - admin 用户管理
 - SeedDream API 封装
 - Seedance 2.0 Fast API 封装
@@ -586,7 +644,7 @@ MVP 可先用 FastAPI 后台任务或简单 DB 队列；后续如任务量增加
 | `videos --draft` | 生成 Fast 草稿 | `POST /api/segments/{id}/generate-video?mode=draft` |
 | `videos` | 生成正式视频 | `POST /api/segments/{id}/generate-video?mode=final` |
 | `transitions` | 生成集间转场 | `POST /api/segments/{id}/generate-transition` |
-| `assemble` | 合集拼接 | 当前版本不在后端拼接；提供下载清单，编导本地处理 |
+| `assemble` | 合集拼接 | 后端生成有顺序的 ffmpeg concat 清单和本地执行命令，编导下载素材后本地运行 |
 | `poll` | 轮询下载 | `workers/video_poller.py` + `GET /api/tasks/{id}` |
 | `check-prompt` | Gate2 静态扫描 | `POST /api/gates/episode/{id}/gate2` |
 | `check-timeline` | Gate3 时间线检查 | `POST /api/gates/episode/{id}/gate3` |
@@ -779,13 +837,14 @@ draft
 
 1. 修复当前代码可运行性
    - 修复前端 lint 中的 `next/link` 问题。
-   - 修复 Supabase env 缺失导致 build prerender 失败的问题。
+   - 删除 `/register` 页面，移除 Supabase env 对 build 的阻塞。
    - 修复后端 model import 问题。
 
 2. 打通认证
-   - 增加 `email`、`is_active` 字段。
-   - 实现 Supabase JWT 校验。
-   - 实现 `/auth/sync`。
+   - 增加 `email`、`password_hash`、`is_active` 字段。
+   - 实现 `/auth/login`、`/auth/me`。
+   - 实现 FastAPI 自签 JWT 和校验依赖。
+   - 实现 admin 创建/禁用员工账号。
    - 前端 API client 自动携带 JWT。
 
 3. 落地 Volcengine 服务层
