@@ -1,0 +1,816 @@
+# AI Manga Platform - V2 Web SaaS 架构规划
+
+> 更新时间：2026-04-20  
+> 状态：产品流程确认，进入 Web SaaS 骨架落地阶段
+
+## 1. 产品定位
+
+AI Manga Platform 是面向 MCN 编导团队的内部 Web SaaS 工具。
+
+目标不是重做 `anime-video-production` skill 的创作逻辑，而是把原来的本地 skill/CLI 工作流搬到网页里，让编导在浏览器中逐步触发每个生产环节，后端负责调用模型 API、记录状态、做 Gate 检查和沉淀项目数据。
+
+核心变化：
+
+- 原流程不变：规划、剧本、台词、素材、视频、结算、转场、合集仍然按原 skill 的生产顺序执行。
+- 执行形态变化：从本地 skill/CLI 变成 Web SaaS。
+- 视频生成变化：把即梦 CLI 换成 Volcengine Seedance 2.0 Fast API。
+- 图片生成保留：使用 Volcengine SeedDream。
+- 文件存储策略变化：不接 OSS，Volcengine 返回的临时 CDN URL 存 DB，前端展示并提供下载按钮，编导下载到本地电脑磁盘。
+
+## 2. 外部模型与 API
+
+所有 AI 图片/视频生成都走 Volcengine，共用同一个 `volcengine_api_key`。
+
+### 2.1 图片生成
+
+图片生成使用 SeedDream。
+
+用途：
+
+- 角色图生成：`text2image`
+- 场景图生成：`text2image`
+- 三视图/参考图生成：`image2image`
+
+`image2image` 需要用户上传参考图。参考图只需要存服务器临时目录，用于提交 Volcengine API，不作为长期资产存储。
+
+### 2.2 视频生成
+
+视频生成使用 Seedance 2.0 Fast。
+
+用途：
+
+- 视频分镜：`multimodal2video`
+- 视频转场：`frames2video`
+- 状态查询：`query_result`
+
+约束：
+
+- Seedance 2.0 Fast 并发限制按 1 处理。
+- 后端必须保证同一时刻只提交一个 Seedance 视频任务。
+- 多个视频任务进入队列，前端展示排队、生成中、成功、失败状态。
+
+### 2.3 存储策略
+
+不接 OSS。
+
+Volcengine 生成结果返回临时 CDN URL 后：
+
+- 后端把 URL、任务状态、原始响应、过期时间记录到 DB。
+- 前端直接用 URL 预览图片/视频。
+- 前端提供下载按钮。
+- 编导把最终素材下载到本地电脑磁盘保存。
+
+例外：
+
+- `image2image` 的参考图上传到服务器临时目录。
+- 临时目录文件只服务于一次 API 调用或短期重试，后续可定期清理。
+
+## 3. 用户与权限
+
+### 3.1 角色
+
+| 角色 | 权限 |
+| --- | --- |
+| `editor` | 只能查看和操作自己 `owner_id` 下的项目 |
+| `admin` | 可查看所有项目，可代管项目，可管理用户和任务 |
+
+### 3.2 认证方案
+
+前端使用 Supabase Auth 登录。
+
+后端目标方案：
+
+- 前端携带 Supabase JWT 调用后端。
+- 后端校验 JWT，读取 `sub` 和 `email`。
+- 后端通过 `/auth/sync` 把 Supabase 用户同步到 `user_profiles`。
+- `ADMIN_EMAILS` 命中的邮箱自动赋予 `admin`。
+
+MVP 过渡方案：
+
+- 当前代码仍使用 `X-User-Id` header。
+- 后续应替换为 Supabase JWT，避免前端伪造用户 ID。
+
+### 3.3 用户表目标字段
+
+`user_profiles`：
+
+| 字段 | 说明 |
+| --- | --- |
+| `id` | Supabase user id |
+| `email` | 用户邮箱，来自 Supabase JWT |
+| `display_name` | 展示名 |
+| `role` | `editor` 或 `admin` |
+| `is_active` | 是否启用 |
+| `created_at` | 创建时间 |
+
+离职处理：
+
+- 不删除账号。
+- 设置 `is_active=false`。
+- 如接 Supabase Admin API，再同步 ban Supabase 用户。
+- 项目 `owner_id` 不转移，admin 可代管。
+
+## 4. 核心生产流程
+
+系统保留原 skill 的 8 步手动流水线。编导逐步触发，Gate 自动检查。
+
+```text
+规划
+  -> 剧本
+  -> 台词
+  -> Gate0
+  -> 素材生成
+  -> Gate1
+  -> 视频提示词 + 视频生成
+  -> Gate2
+  -> 结算
+  -> Gate3
+  -> 转场
+  -> 合集
+```
+
+### 4.1 规划
+
+编导创建项目，填写或导入：
+
+- 世界观
+- 主角/反派/配角设定
+- 风格关键词
+- 章节规划
+- 集数范围
+- 禁用规则
+- 镜头和台词偏好
+
+数据落在：
+
+- `projects.series_bible`
+- `projects.book_rules`
+- `projects.current_focus`
+- `characters`
+- `scenes`
+- `user_style_memory`
+
+### 4.2 剧本
+
+每一集生成或录入结构化剧本。
+
+数据落在：
+
+- `episodes.screenplay`
+- `episodes.screenplay_meta`
+- `segments`
+
+### 4.3 台词
+
+每一集生成或录入台词表。
+
+数据落在：
+
+- `episodes.dialogue_sheet`
+- `user_style_memory.dialogue_style_edits`
+- `user_style_memory.style_preferences`
+
+### 4.4 Gate0：剧本与台词检查
+
+自动检查：
+
+- 章节是否一致
+- 反派等级是否越界
+- 台词密度是否合理
+- 重复表达是否过多
+- 上下集承接是否明确
+- 禁用规则是否触发
+
+数据落在：
+
+- `gate_results`
+
+### 4.5 素材生成
+
+调用 SeedDream 生成角色图、场景图、三视图或参考图变体。
+
+任务类型：
+
+- `character_text2image`
+- `scene_text2image`
+- `reference_image2image`
+
+数据落在：
+
+- `assets`
+- `generation_tasks`
+
+### 4.6 Gate1：素材检查
+
+自动检查：
+
+- 角色外观锚点是否一致
+- 场景色温和设定是否一致
+- 必要角色/场景素材是否齐全
+- 素材是否被编导选中
+
+数据落在：
+
+- `gate_results`
+- `assets.is_selected`
+
+### 4.7 视频提示词 + 视频生成
+
+系统根据剧本、台词、角色图、场景图、风格规则生成视频提示词。
+
+编导确认后，调用 Seedance 2.0 Fast：
+
+- 分镜视频：`multimodal2video`
+- 转场视频：`frames2video`
+
+后端记录：
+
+- Volcengine task id
+- 请求 payload
+- 查询状态
+- 返回 CDN URL
+- 错误信息
+- 消耗额度
+
+数据落在：
+
+- `segments.video_prompt`
+- `segments.video_status`
+- `segments.video_task_id`
+- `segments.video_url`
+- `generation_tasks`
+
+### 4.8 Gate2：视频检查
+
+自动检查：
+
+- 分段是否都有视频
+- 视频状态是否成功
+- 视频 URL 是否可访问
+- 关键角色/场景是否覆盖
+- 片段时长是否符合预期
+
+数据落在：
+
+- `gate_results`
+
+### 4.9 结算
+
+按项目、集、任务统计成本。
+
+数据来源：
+
+- `generation_tasks.credit_cost`
+- `segments.credit_cost`
+- `assets.credit_cost`
+
+### 4.10 Gate3：发布前检查
+
+自动检查：
+
+- 本集剧本、台词、素材、视频是否齐全
+- 是否存在失败任务
+- 是否存在未处理 Gate blocker
+- 是否已完成下载/交付确认
+
+### 4.11 转场与合集
+
+转场使用 Seedance 2.0 Fast `frames2video`。
+
+合集阶段不负责长期云端存储。系统提供结果预览和下载入口，编导下载到本地电脑磁盘后进入后续剪辑或发布流程。
+
+## 5. 数据模型规划
+
+当前已有模型：
+
+- `UserProfile`
+- `Project`
+- `UserStyleMemory`
+- `Episode`
+- `Segment`
+- `Character`
+- `Scene`
+- `Asset`
+- `GateResult`
+- `CharacterState`
+- `GenerationTask`
+
+需要调整或补齐：
+
+### 5.1 UserProfile
+
+新增：
+
+```python
+email: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+```
+
+### 5.2 Asset
+
+用于 SeedDream 图片结果和人工上传参考图。
+
+建议字段语义：
+
+| 字段 | 说明 |
+| --- | --- |
+| `asset_type` | `character` / `scene` / `reference` / `three_view` |
+| `ref_id` | 关联角色、场景或其他业务对象 |
+| `file_url` | Volcengine CDN URL 或临时预览 URL |
+| `file_path` | 服务器临时文件路径，仅上传参考图需要 |
+| `status` | `pending` / `generating` / `succeeded` / `failed` |
+| `submit_id` | Volcengine task id |
+| `generation_prompt` | 图片提示词 |
+| `candidate_group` | 同一批候选图分组 |
+| `is_selected` | 编导是否选中 |
+
+### 5.3 Segment
+
+用于视频分镜状态。
+
+建议状态：
+
+- `pending`
+- `queued`
+- `generating`
+- `succeeded`
+- `failed`
+
+`video_url` 存 Volcengine CDN URL。
+
+### 5.4 GenerationTask
+
+统一记录 SeedDream 和 Seedance 任务。
+
+建议字段语义：
+
+| 字段 | 说明 |
+| --- | --- |
+| `task_type` | `image_text2image` / `image_image2image` / `video_multimodal2video` / `video_frames2video` |
+| `api_provider` | 固定为 `volcengine` |
+| `api_task_id` | Volcengine task id |
+| `status` | `queued` / `pending` / `generating` / `succeeded` / `failed` |
+| `request_payload` | 提交给 Volcengine 的请求 |
+| `response_data` | Volcengine 原始返回 |
+| `credit_cost` | 成本 |
+| `error_message` | 错误信息 |
+| `created_by` | 触发任务的用户 |
+| `completed_at` | 完成时间 |
+
+## 6. 后端模块规划
+
+目标结构：
+
+```text
+backend/
+  app/
+    auth.py
+    config.py
+    database.py
+    models/
+    schemas/
+    routers/
+      auth.py
+      admin.py
+      projects.py
+      episodes.py
+      segments.py
+      assets.py
+      gates.py
+      tasks.py
+    services/
+      supabase.py
+      volcengine.py
+      seedream.py
+      seedance.py
+      gates.py
+      task_queue.py
+      temp_files.py
+    workers/
+      video_poller.py
+```
+
+### 6.1 不使用 OSS
+
+删除或不实现 OSS 模块。
+
+原计划里的 `oss.py`、S3、TOS 长期对象存储不进入当前版本。
+
+### 6.2 任务执行策略
+
+图片任务：
+
+- 可直接提交 Volcengine。
+- 根据 API 返回形态决定同步返回或轮询。
+
+视频任务：
+
+- Seedance 2.0 Fast 并发限制为 1。
+- 后端需要任务队列或 DB 锁。
+- 只允许一个 `video_*` 任务处于实际提交/生成中。
+- 其他任务保持 `queued`。
+
+轮询：
+
+- 后端调用 `query_result` 更新 `generation_tasks`。
+- 前端轮询后端任务状态，不直接轮询 Volcengine。
+
+MVP 可先用 FastAPI 后台任务或简单 DB 队列；后续如任务量增加，再引入 Redis/Celery。
+
+## 7. API 规划
+
+### 7.1 Auth
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `POST` | `/auth/sync` | Supabase 登录后同步用户到 `user_profiles` |
+
+### 7.2 Projects
+
+当前已实现基础 CRUD，后续补齐项目规划字段编辑。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `GET` | `/api/projects` | 项目列表 |
+| `POST` | `/api/projects` | 创建项目 |
+| `GET` | `/api/projects/{id}` | 项目详情 |
+| `PATCH` | `/api/projects/{id}` | 更新项目 |
+| `DELETE` | `/api/projects/{id}` | 删除项目 |
+
+### 7.3 Episodes
+
+当前已实现基础 CRUD，后续补齐剧本、台词、Gate 流程。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `GET` | `/api/episodes/by-project/{project_id}` | 项目下集数列表 |
+| `POST` | `/api/episodes` | 创建集数 |
+| `GET` | `/api/episodes/{id}` | 集数详情 |
+| `PATCH` | `/api/episodes/{id}` | 更新集数 |
+
+### 7.4 Assets
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `POST` | `/api/assets/generate-image` | 调 SeedDream 生成角色/场景图 |
+| `POST` | `/api/assets/image2image` | 上传参考图并调 SeedDream image2image |
+| `GET` | `/api/assets/by-project/{project_id}` | 项目素材列表 |
+| `PATCH` | `/api/assets/{id}/select` | 选择候选素材 |
+| `GET` | `/api/assets/{id}/download` | 返回可下载 URL |
+
+### 7.5 Segments / Videos
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `POST` | `/api/segments/{id}/prompt` | 生成或更新视频提示词 |
+| `POST` | `/api/segments/{id}/generate-video` | 提交 Seedance multimodal2video |
+| `POST` | `/api/segments/{id}/generate-transition` | 提交 Seedance frames2video |
+| `GET` | `/api/segments/{id}` | 查询分段和视频状态 |
+
+### 7.6 Gates
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `POST` | `/api/gates/episode/{episode_id}/gate0` | 剧本/台词检查 |
+| `POST` | `/api/gates/episode/{episode_id}/gate1` | 素材检查 |
+| `POST` | `/api/gates/episode/{episode_id}/gate2` | 视频检查 |
+| `POST` | `/api/gates/episode/{episode_id}/gate3` | 发布前检查 |
+| `GET` | `/api/gates/episode/{episode_id}` | 查看 Gate 结果 |
+
+### 7.7 Tasks
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `GET` | `/api/tasks/{id}` | 查询任务状态 |
+| `POST` | `/api/tasks/poll` | 后端触发一次 query_result 轮询 |
+| `GET` | `/api/admin/tasks` | admin 查看全局任务 |
+
+## 8. 前端页面规划
+
+### 8.1 已有页面
+
+- `/login`
+- `/register`
+- `/projects`
+- `/projects/{projectId}`
+
+### 8.2 待补页面
+
+| 页面 | 说明 |
+| --- | --- |
+| `/projects/new` | 创建项目 |
+| `/projects/{projectId}/bible` | 项目设定、风格规则、角色和场景 |
+| `/projects/{projectId}/episodes/{episodeId}` | 单集工作台 |
+| `/projects/{projectId}/episodes/{episodeId}/screenplay` | 剧本 |
+| `/projects/{projectId}/episodes/{episodeId}/dialogue` | 台词 |
+| `/projects/{projectId}/episodes/{episodeId}/assets` | 素材生成与选择 |
+| `/projects/{projectId}/episodes/{episodeId}/videos` | 视频提示词与生成 |
+| `/projects/{projectId}/episodes/{episodeId}/gates` | Gate 检查结果 |
+| `/projects/{projectId}/episodes/{episodeId}/delivery` | 下载与交付 |
+| `/admin/users` | 用户管理 |
+| `/admin/tasks` | 任务监控 |
+
+## 9. 当前代码状态
+
+已完成：
+
+- FastAPI 项目骨架
+- SQLAlchemy async 数据库骨架
+- Alembic 环境文件
+- 项目 CRUD
+- 集数 CRUD
+- 项目/集数 owner 隔离逻辑
+- Next.js 项目骨架
+- Supabase 登录/注册页面
+- dashboard layout
+- 项目列表页
+- 项目详情页
+- API client 初版
+
+未完成：
+
+- Supabase JWT 后端校验
+- `/auth/sync`
+- admin 用户管理
+- SeedDream API 封装
+- Seedance 2.0 Fast API 封装
+- `query_result` 轮询
+- Seedance 并发限制队列
+- 图片/视频素材页面
+- Gate 自动检查
+- 下载交付流程
+- Alembic migration 版本文件
+- 测试
+
+## 10. 原 Skill 到 Web SaaS 的迁移映射
+
+迁移原则：业务逻辑不变，执行载体变化。
+
+原 `anime-video-production` skill 中的导演视角、真相文件、三层规则栈、集数门禁、多 Agent 流水线、命名规范、15 秒分段、4 秒转场、提示词三段式结构全部保留。
+
+变化只发生在执行层：
+
+- `dreamina` CLI 调用改成 Volcengine API 调用。
+- 本地 markdown/json 真相文件改成数据库表与 JSONB 字段。
+- 本地目录状态改成 Web UI 状态。
+- 本地 `auto_submit.py` 命令改成后端 service/router/worker。
+- 本地输出文件改成 Volcengine CDN URL 预览和下载。
+- 编导最终仍下载到本地电脑磁盘保存，不做云端长期对象存储。
+
+### 10.1 真相文件迁移
+
+| 原 skill 文件 | Web SaaS 落点 | 说明 |
+| --- | --- | --- |
+| `series_bible.md` | `projects.series_bible` JSONB | 世界观、角色设定、章节结构、反派等级枚举 |
+| `current_focus.md` | `projects.current_focus` JSONB | 当前章节重点、下一集方向、已完成集记录 |
+| `book_rules.md` | `projects.book_rules` JSONB | 项目规则、角色锚点、场景色温、动作规则、台词规则 |
+| `project.json` | `episodes` + `segments` + `assets` | 集数、段、角色/场景引用、素材映射 |
+| `timeline_truth.json` | `episodes.start_time/start_scene/end_time/end_scene/same_scene_next/transition_desc` | 时间线连续性 |
+| `asset_truth.json` | `assets` + `generation_tasks` | 图片/视频素材状态、task id、URL |
+| `character_state.json` | `character_states` | 每集结尾角色伤势、位置、情绪、实力展示 |
+| `gate_results/EPxx_gate.json` | `gate_results` | Gate0-Gate3 检查结果 |
+| `提示词/剧本/EPxx_剧本.md` | `episodes.screenplay` + `episodes.screenplay_meta` | 剧本正文和 YAML frontmatter |
+| `提示词/剧本/EPxx_台词表.md` | `episodes.dialogue_sheet` | 台词表、留白、重复词统计 |
+| `提示词/视频/EPxx_段xx.txt` | `segments.video_prompt` | 单段视频提示词 |
+| `任务记录/*_submit_ids.txt` | `generation_tasks` | API task id、状态、错误、原始响应 |
+
+### 10.2 `auto_submit.py` 命令迁移
+
+| 原命令 | Web SaaS 功能 | 后端建议落点 |
+| --- | --- | --- |
+| `init` | 创建项目模板 | `POST /api/projects` + 初始化 JSONB |
+| `name` | 预览命名和参考图顺序 | `GET /api/episodes/{id}/asset-order` |
+| `status` | 查看项目状态 | `GET /api/projects/{id}/status` |
+| `images` | 生成角色/场景图 | `POST /api/assets/generate-image` |
+| `threeway` | 生成三视图 | `POST /api/assets/image2image` |
+| `videos --draft` | 生成 Fast 草稿 | `POST /api/segments/{id}/generate-video?mode=draft` |
+| `videos` | 生成正式视频 | `POST /api/segments/{id}/generate-video?mode=final` |
+| `transitions` | 生成集间转场 | `POST /api/segments/{id}/generate-transition` |
+| `assemble` | 合集拼接 | 当前版本不在后端拼接；提供下载清单，编导本地处理 |
+| `poll` | 轮询下载 | `workers/video_poller.py` + `GET /api/tasks/{id}` |
+| `check-prompt` | Gate2 静态扫描 | `POST /api/gates/episode/{id}/gate2` |
+| `check-timeline` | Gate3 时间线检查 | `POST /api/gates/episode/{id}/gate3` |
+
+### 10.3 CLI 参数到 API 参数的迁移
+
+| CLI 概念 | API 概念 | SaaS 处理方式 |
+| --- | --- | --- |
+| `--image` 顺序 | multimodal input 顺序 | 后端生成 `asset_order`，前端显示 `@参考图N` 对照表 |
+| `@参考图1` | 图片输入索引 | 仍保留在提示词里，必须和 `asset_order` 一致 |
+| `--duration=15` | segment duration | `segments.duration` 默认 15 |
+| `--ratio=16:9` | video ratio | 项目/段级配置，默认 16:9 |
+| `--model_version=seedance2.0fast` | Seedance 2.0 Fast | 当前 SaaS 默认视频模型 |
+| `--poll` | 后端轮询 | 前端不直接轮询 Volcengine，只轮询本系统任务 |
+| `submit_id` | `generation_tasks.api_task_id` | 所有外部 task id 统一进 DB |
+| `download_dir` | 下载按钮 | 前端通过 CDN URL 下载到编导本地电脑 |
+
+## 11. Gate 规则迁移
+
+Gate 逻辑必须保留原 skill 的阻断/警告语义。能确定性检查的规则优先用代码实现，不依赖 LLM。
+
+### 11.1 Gate0：剧本一致性 + 台词合理性
+
+触发时机：剧本和台词表定稿后，进入视频提示词生成前。
+
+阻断级检查：
+
+- 反派等级校验：`screenplay_meta.villain_level` 必须在 `series_bible` 当前章节允许范围内。
+- 角色状态连续校验：本集开场状态必须承接上一集 `character_states`。
+- frontmatter 完整性：缺 `villain_level`、`villain_name`、`character_states` 任一字段则无效。
+- 集内重复词：同一关键词超过 2 次。
+- 集内重复句式：同一句式结构重复。
+- 跨集重复：与前 2 集标志性台词或句式雷同。
+- 声线冲突：同一个 3 秒时间段同时标注独白和台词。
+- 场景脱离：角色独处时出现口型对白。
+- 意图宣告：角色向观众解释意图，而不是对角色说话。
+
+警告级检查：
+
+- 上集伏笔未在本集解决或登记为后续伏笔。
+- 弧线偏离当前章节核心命题。
+- 本集反派弱于上集反派。
+- 章节末集未设置下章衔接钩子。
+- 连续 3 个以上 3 秒时间段都有语音，没有纯画面留白。
+- 相邻两句台词信息零增量。
+- 人设偏离。
+
+### 11.2 Gate1：素材完整性
+
+触发时机：提交视频任务前。
+
+阻断级检查：
+
+- 段所需角色图不存在。
+- 段所需场景图不存在。
+- 场景图包含人物风险未确认。
+- 同地点不同时段复用了同一场景图。
+- `@参考图N` 顺序与后端 `asset_order` 不一致。
+- 未选择候选素材。
+
+### 11.3 Gate2：提示词合规
+
+触发时机：视频提示词提交 Seedance 前。
+
+保留原 skill 的正则静态扫描，零 LLM 成本。
+
+阻断级规则：
+
+| 规则 | 检查 |
+| --- | --- |
+| R08 | 含“快速”“迅速”“飞速”“高速”等高速词，必须改为“慢动作”或“匀速缓慢” |
+| R09 | 出现双角色但未写明“两人相距约 X 米，中间有明确空白距离” |
+| R10 | 单段口型对白超过 6 字，旁白/独白不受此限制 |
+| R11 | 含“手部特写”“手指细节” |
+| R14 | 转场描述或拼接说明中含“溶解”“叠化” |
+
+警告级规则：
+
+| 规则 | 检查 |
+| --- | --- |
+| R15 | 时间段缺少动态元素 |
+| R03 | `@参考图N` 数量与角色+场景输入不符 |
+
+### 11.4 Gate3：时间线与交付检查
+
+触发时机：单集视频生成后、交付前。
+
+阻断级检查：
+
+- 时间倒退：本集开场时间早于上集结尾时间。
+- 上集结尾场景与本集开场场景关系未登记。
+- 非同场景续集错误使用上集视频衔接。
+- 本集存在失败任务。
+- 本集存在未处理 Gate blocker。
+- 必要视频 URL 缺失。
+
+## 12. 提示词、命名与任务状态规范
+
+### 12.1 分段与时长
+
+保留原 skill 的单位：
+
+- 每集由多个 segment 组成。
+- 每段默认 15 秒。
+- 转场默认 4 秒。
+- 通常每集 4-6 段，约 60-90 秒。
+
+### 12.2 命名规范
+
+Web SaaS 不一定在服务器生成最终本地文件名，但必须保存建议文件名，供下载按钮使用。
+
+| 类型 | 建议文件名 |
+| --- | --- |
+| 角色立绘 | `角色-[角色名]-[状态].png` |
+| 角色三视图 | `角色-[角色名]-三视图.png` |
+| 场景图 | `场景-[地点]-[时间段].png` |
+| 视频正片 | `第[XX]集[XX]段-[段名].mp4` |
+| 视频草稿 | `草稿-第[XX]集[XX]段-[段名].mp4` |
+| 转场视频 | `转场-EP[XX]到EP[XX]-[场景描述]-4s.mp4` |
+
+建议在 `assets.metadata`、`segments.metadata` 或新增字段中保存：
+
+- `suggested_filename`
+- `download_url`
+- `cdn_expires_at`
+
+### 12.3 提示词三段式结构
+
+原结构保留：
+
+```text
+第一段：素材声明区
+  @参考图1 作为角色形象
+  @参考图2 参考场景背景，画面无任何人物
+
+第二段：规则注入区
+  通用护栏 + 风格规则 + 项目规则
+
+第三段：时间轴叙事区
+  0-3s：画面描述，镜头描述
+  台词："≤6字"
+  环境音效：...
+```
+
+后端生成提示词时必须同时保存：
+
+- `asset_order`: `@参考图N` 到 asset 的映射。
+- `rule_stack_snapshot`: 本次注入的规则快照。
+- `prompt_text`: 最终提交给 Seedance 的完整提示词。
+- `gate2_result`: 提交前检查结果。
+
+### 12.4 任务状态机
+
+统一状态：
+
+```text
+draft
+  -> queued
+  -> submitting
+  -> generating
+  -> succeeded
+  -> failed
+```
+
+补充状态：
+
+- `blocked_by_gate`
+- `cancelled`
+- `expired_url`
+
+视频任务串行规则：
+
+- 所有 `video_multimodal2video` 和 `video_frames2video` 共享同一把 Seedance 锁。
+- 只要存在 `submitting` 或 `generating` 的视频任务，新视频任务只能进入 `queued`。
+- 任务完成或失败后，worker 再取下一个 queued 任务。
+
+错误分类保留原脚本经验：
+
+| 错误关键词 | 处理 |
+| --- | --- |
+| `content policy` | 标记审核失败，要求修改提示词 |
+| `credit` / `insufficient` | 标记额度不足 |
+| `EOF` / `timeout` | 可重试 |
+| `ExceedConcurrencyLimit` | 回到队列，延迟重试 |
+| `upload phase, no file upload` | 视为并发/上传冲突，串行重试 |
+| `querying` 长时间不结束 | 保持生成中，展示排队信息 |
+| 空 `fail_reason` | 原样重试一次后转人工 |
+
+## 13. 下一步执行顺序
+
+1. 修复当前代码可运行性
+   - 修复前端 lint 中的 `next/link` 问题。
+   - 修复 Supabase env 缺失导致 build prerender 失败的问题。
+   - 修复后端 model import 问题。
+
+2. 打通认证
+   - 增加 `email`、`is_active` 字段。
+   - 实现 Supabase JWT 校验。
+   - 实现 `/auth/sync`。
+   - 前端 API client 自动携带 JWT。
+
+3. 落地 Volcengine 服务层
+   - `services/volcengine.py`
+   - `services/seedream.py`
+   - `services/seedance.py`
+   - `services/temp_files.py`
+
+4. 落地任务系统
+   - `GenerationTask` 状态流转。
+   - Seedance 并发限制为 1。
+   - `query_result` 轮询。
+
+5. 落地素材与视频工作台
+   - 图片生成。
+   - 参考图上传。
+   - 视频提示词确认。
+   - 视频生成。
+   - 预览和下载。
+
+6. 落地 Gate 检查
+   - Gate0 到 Gate3。
+   - blocker/warning 结果展示。
+
+7. 补 admin 和监控
+   - 用户管理。
+   - 全局任务队列。
+   - 成本统计。
